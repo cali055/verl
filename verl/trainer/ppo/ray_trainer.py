@@ -256,6 +256,8 @@ def compute_advantage(
             adv_kwargs["index"] = data.non_tensor_batch["uid"]
         if "reward_baselines" in data.batch:  # optional
             adv_kwargs["reward_baselines"] = data.batch["reward_baselines"]
+        if "tool_cells" in data.non_tensor_batch:  # for cell-identity advantage normalization
+            adv_kwargs["tool_cells"] = data.non_tensor_batch["tool_cells"]
 
         # calculate advantage estimator
         advantages, returns = adv_estimator_fn(**adv_kwargs)
@@ -1437,9 +1439,9 @@ class RayPPOTrainer:
                             )
 
                     # Operating Mode Selection:
-                    # - Bypass mode: Sets old_log_probs = rollout_log_probs (2 policies: π_rollout, π_θ)
-                    # - Decoupled mode: Recomputes old_log_probs as proximal anchor (3 policies: π_rollout, π_old, π_θ)
-                    #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
+                    # - Bypass mode: Sets old_log_probs = rollout_log_probs (2 policies: p_rollout, p_?)
+                    # - Decoupled mode: Recomputes old_log_probs as proximal anchor (3 policies: p_rollout, p_old, p_?)
+                    #   Note: p_old computed once per data batch, serves as stable reference during mini-batch updates
                     rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
                     bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
                     if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
@@ -1509,8 +1511,8 @@ class RayPPOTrainer:
                             batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
 
                         # Compute rollout correction: IS weights, rejection sampling, and metrics
-                        # Only runs in decoupled mode (computes once per batch using stable π_old)
-                        # In bypass mode, this is skipped - actor computes metrics from evolving π_θ vs π_rollout
+                        # Only runs in decoupled mode (computes once per batch using stable p_old)
+                        # In bypass mode, this is skipped - actor computes metrics from evolving p_? vs p_rollout
                         if (
                             rollout_corr_config is not None
                             and "rollout_log_probs" in batch.batch

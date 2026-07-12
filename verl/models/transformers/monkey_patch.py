@@ -296,15 +296,15 @@ def apply_monkey_patch(
         f"{ulysses_sp_size}or vise versa. Upon ulysses_sp_size % num_key_value_heads == 0,"
         f"kv heads are repeated to ensure correctness."
     )
-
-    if is_trl_available():
-        from trl import AutoModelForCausalLMWithValueHead  # type: ignore
-
-        def state_dict(self, *args, **kwargs):
-            return torch.nn.Module.state_dict(self, *args, **kwargs)
-
-        AutoModelForCausalLMWithValueHead.state_dict = state_dict
-        print("Monkey patch state_dict in AutoModelForCausalLMWithValueHead. ")
+# 
+#     if is_trl_available():
+#         from trl import AutoModelForCausalLMWithValueHead  # type: ignore
+# 
+# #         def state_dict(self, *args, **kwargs):
+# #             return torch.nn.Module.state_dict(self, *args, **kwargs)
+# # 
+#         AutoModelForCausalLMWithValueHead.state_dict = state_dict
+#         print("Monkey patch state_dict in AutoModelForCausalLMWithValueHead. ")
 
     # TODO: VLM models only, unify monkey patch to LLM models.
     if model.config.model_type in ["qwen2_5_vl", "qwen2_vl"]:

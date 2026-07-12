@@ -205,7 +205,9 @@ class ToolAgentLoop(AgentLoopBase):
             metrics=agent_data.metrics,
             extra_fields={},
         )
-        output.extra_fields.update({"turn_scores": agent_data.turn_scores, "tool_rewards": agent_data.tool_rewards})
+        output.extra_fields.update({"turn_scores": agent_data.turn_scores,"tool_rewards": agent_data.tool_rewards,"tool_cells": agent_data.extra_fields.get("tool_cells", []),
+        "puzzle_solved": agent_data.extra_fields.get("enter_value_gt", {}).get("puzzle_solved", False),
+        })
         return output
 
     async def _handle_pending_state(self, agent_data: AgentData, sampling_params: dict[str, Any]) -> AgentState:
@@ -247,7 +249,8 @@ class ToolAgentLoop(AgentLoopBase):
         # Check termination conditions
         if not ignore_termination and len(agent_data.response_mask) >= self.response_length:
             return AgentState.TERMINATED
-        if self.max_assistant_turns and agent_data.assistant_turns >= self.max_assistant_turns:
+        per_sample_max = agent_data.tools_kwargs.get("max_assistant_turns", self.max_assistant_turns) #CHANGE
+        if per_sample_max and agent_data.assistant_turns >= per_sample_max:                           #CHANGE  
             return AgentState.TERMINATED
         if self.max_user_turns and agent_data.user_turns >= self.max_user_turns:
             return AgentState.TERMINATED
@@ -424,6 +427,8 @@ class ToolAgentLoop(AgentLoopBase):
             )
         except Exception as e:
             logger.warning(f"Error when executing tool: {e}")
+            if agent_data is not None:
+                agent_data.extra_fields.setdefault("tool_cells", []).append(("INVALID", "INVALID"))
             return (
                 ToolResponse(
                     text=f"Error when executing tool: {e}",

@@ -33,6 +33,8 @@ from verl.trainer.config import AlgoConfig
 from verl.utils import as_torch_index, group_mean_std
 from verl.utils.import_utils import deprecated
 from verl.workers.config import ActorConfig
+import math
+
 
 PolicyLossFn = Callable[
     [
@@ -318,6 +320,9 @@ def compute_grpo_outcome_advantage(
                 id2std[idx] = torch.std(scores_tensor)
             else:
                 raise ValueError(f"no score in prompt index: {idx}")
+
+
+
         for i in range(bsz):
             if norm_adv_by_std_in_grpo:
                 scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
@@ -327,6 +332,384 @@ def compute_grpo_outcome_advantage(
 
     return scores, scores
 
+@register_adv_est("grpo_process")
+def compute_grpo_process_advantage(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    tool_cells: Optional[list] = None,
+    epsilon: float = 1e-6,
+    norm_adv_by_std_in_grpo: bool = True,
+    config: Optional[AlgoConfig] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    bs, response_length = token_level_rewards.shape
+    advantages = torch.zeros_like(token_level_rewards)
+
+    with torch.no_grad():
+        # --- Step 1: detect assistant turn boundaries per rollout ---
+        mask_int = response_mask.long()
+        padded = torch.cat([mask_int, mask_int.new_zeros(bs, 1)], dim=1)
+        is_transition = (padded[:, :-1] == 1) & (padded[:, 1:] == 0)
+
+        transitions = [is_transition[i].nonzero(as_tuple=False).squeeze(-1) for i in range(bs)]
+        K = [len(t) for t in transitions]
+        print(f"[grpo_process] rollouts with K>4: {sum(1 for k in K if k > 4)}")
+
+        # --- Step 2: group rollouts by prompt index ---
+        id2indices = defaultdict(list)
+        for i in range(bs):
+            id2indices[index[i]].append(i)
+
+        # factors applied to group_min for the worst-behavior spans
+        INVALID_FACTOR = 1.25
+        JSON_FACTOR = 1.5
+        INVALID_FLOOR = -1.5   # used when group_min >= 0
+        JSON_FLOOR = -2.0      # used when group_min >= 0
+
+        # --- Step 3: cell-identity vertical normalization (mean-of-means baseline) ---
+        for idx, group in id2indices.items():
+
+            unique_cells = []
+            for i in group:
+                cells_i = tool_cells[i] if tool_cells is not None else []
+                for cell in cells_i:
+                    if cell is not None and cell not in unique_cells:
+                        unique_cells.append(cell)
+
+            valid_adv_vals = []   # per-attempt advantages from valid cells in this group
+
+            for cell in unique_cells:
+                if cell == ("INVALID", "INVALID"):
+                    # advantage assigned in Step 3c (group_min * factor)
+                    continue
+
+                # collect every attempt at this cell, grouped by rollout
+                participants = []                      # (i, k, pos, r) per attempt
+                rollout_attempts = defaultdict(list)   # rollout i -> [r per attempt]
+                for i in group:
+                    cells_i = tool_cells[i] if tool_cells is not None else []
+                    for k, c in enumerate(cells_i):
+                        if c == cell and k < K[i]:
+                            pos = transitions[i][k].item()
+                            r = token_level_rewards[i, pos]
+                            participants.append((i, k, pos, r))
+                            rollout_attempts[i].append(r)
+
+                if not participants:
+                    continue
+
+                # --- mean-of-means baseline ---
+                # one value per participating rollout = mean of its attempts at this cell,
+                # plus one zero per non-participating rollout, divide by full group size.
+                per_rollout_means = torch.stack(
+                    [torch.stack(rs).mean() for rs in rollout_attempts.values()]
+                )
+                n_zeros = len(group) - len(rollout_attempts)
+                zero_pad = torch.zeros(n_zeros, device=token_level_rewards.device)
+                baseline_pop = torch.cat([per_rollout_means, zero_pad])
+                mean_c = torch.mean(baseline_pop)
+
+                # advantage emitted per attempt (raw r), mean-only centering
+                for i, k, pos, r in participants:
+                    normed = r - mean_c
+                    valid_adv_vals.append(normed)
+
+                    turn_start = transitions[i][k - 1].item() + 1 if k > 0 else 0
+                    turn_end = pos
+                    advantages[i, turn_start:turn_end + 1] = normed
+
+            # --- Step 3c: INVALID and direct-JSON get the worst advantage in the group ---
+            if valid_adv_vals:
+                group_min = torch.stack(valid_adv_vals).min().item()
+            else:
+                group_min = 0.0
+
+            if group_min < 0:
+                invalid_adv = group_min * INVALID_FACTOR
+                json_adv = group_min * JSON_FACTOR
+            else:
+                invalid_adv = INVALID_FLOOR
+                json_adv = JSON_FLOOR
+
+            for i in group:
+                cells_i = tool_cells[i] if tool_cells is not None else []
+                has_call = any(c is not None for c in cells_i)
+
+                if not has_call and K[i] > 0:
+                    # direct-JSON rollout (no tool calls at all)
+                    pos = transitions[i][-1].item()
+                    advantages[i, 0:pos + 1] = json_adv
+                    continue
+
+                # INVALID turns within a rollout that did make calls
+                for k, c in enumerate(cells_i):
+                    if c == ("INVALID", "INVALID") and k < K[i]:
+                        pos = transitions[i][k].item()
+                        turn_start = transitions[i][k - 1].item() + 1 if k > 0 else 0
+                        advantages[i, turn_start:pos + 1] = invalid_adv
+
+        # --- DEBUG: cell-advantage stats for every puzzle in this batch ---
+        if not hasattr(compute_grpo_process_advantage, '_call_count'):
+            compute_grpo_process_advantage._call_count = 0
+        compute_grpo_process_advantage._call_count += 1
+        if compute_grpo_process_advantage._call_count % 10 == 1:
+
+            print(f"\n[CELL_ADV_DEBUG]")
+            for idx, group in id2indices.items():
+                n_unique = len(set(c for i in group for c in (tool_cells[i] or []) if c is not None))
+                cell_stats = []
+                for cell in set(c for i in group for c in (tool_cells[i] or []) if c is not None):
+                    advs_at_cell = []
+                    for i in group:
+                        cells_i = tool_cells[i] or []
+                        for k, c in enumerate(cells_i):
+                            if c == cell and k < K[i]:
+                                pos = transitions[i][k].item()
+                                advs_at_cell.append(advantages[i, pos].item())
+                    if advs_at_cell:
+                        cell_stats.append((cell, len(advs_at_cell), len(group),
+                                           sum(advs_at_cell) / len(advs_at_cell),
+                                           max(advs_at_cell) - min(advs_at_cell)))
+                if cell_stats:
+                    mean_abs_adv = sum(abs(s[3]) for s in cell_stats) / len(cell_stats)
+                    mean_spread = sum(s[4] for s in cell_stats) / len(cell_stats)
+                    mean_participation = sum(s[1] / s[2] for s in cell_stats) / len(cell_stats)
+                    print(f"  puzzle={idx} n_unique_cells={n_unique} "
+                          f"mean|adv|={mean_abs_adv:.4f} mean_spread={mean_spread:.4f} "
+                          f"participation={mean_participation:.2%}")
+                    print(f"  per-cell breakdown:")
+                    for cell, n_part, n_group, mean_adv, spread in cell_stats:
+                        print(f"    cell={cell} participants={n_part}/{n_group} "
+                              f"mean_adv={mean_adv:.4f} spread={spread:.4f}")
+
+    return advantages, advantages
+
+
+@register_adv_est("grpo_process_std")
+def compute_grpo_process_advantage(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    tool_cells: Optional[list] = None,
+    epsilon: float = 1e-6,
+    norm_adv_by_std_in_grpo: bool = True,
+    config: Optional[AlgoConfig] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    bs, response_length = token_level_rewards.shape
+    advantages = torch.zeros_like(token_level_rewards)
+
+    with torch.no_grad():
+        # --- Step 1: detect assistant turn boundaries per rollout ---
+        mask_int = response_mask.long()
+        padded = torch.cat([mask_int, mask_int.new_zeros(bs, 1)], dim=1)
+        is_transition = (padded[:, :-1] == 1) & (padded[:, 1:] == 0)
+
+        transitions = [is_transition[i].nonzero(as_tuple=False).squeeze(-1) for i in range(bs)]
+        K = [len(t) for t in transitions]
+        print(f"[grpo_process] rollouts with K>4: {sum(1 for k in K if k > 4)}")
+
+        # --- Step 2: group rollouts by prompt index ---
+        id2indices = defaultdict(list)
+        for i in range(bs):
+            id2indices[index[i]].append(i)
+
+        # factors applied to group_min for the worst-behavior spans
+        INVALID_FACTOR = 1.25
+        JSON_FACTOR = 1.5
+        INVALID_FLOOR = -1.5   # used when group_min >= 0
+        JSON_FLOOR = -2.0      # used when group_min >= 0
+
+        # --- Step 3: cell-identity vertical normalization (mean-of-means baseline) ---
+        for idx, group in id2indices.items():
+
+            unique_cells = []
+            for i in group:
+                cells_i = tool_cells[i] if tool_cells is not None else []
+                for cell in cells_i:
+                    if cell is not None and cell not in unique_cells:
+                        unique_cells.append(cell)
+
+            valid_adv_vals = []   # per-attempt advantages from valid cells in this group
+
+            for cell in unique_cells:
+                if cell == ("INVALID", "INVALID"):
+                    # advantage assigned in Step 3c (group_min * factor)
+                    continue
+
+                # collect every attempt at this cell, grouped by rollout
+                participants = []                      # (i, k, pos, r) per attempt
+                rollout_attempts = defaultdict(list)   # rollout i -> [r per attempt]
+                for i in group:
+                    cells_i = tool_cells[i] if tool_cells is not None else []
+                    for k, c in enumerate(cells_i):
+                        if c == cell and k < K[i]:
+                            pos = transitions[i][k].item()
+                            r = token_level_rewards[i, pos]
+                            participants.append((i, k, pos, r))
+                            rollout_attempts[i].append(r)
+
+                if not participants:
+                    continue
+
+                # --- mean-of-means baseline ---
+                # one value per participating rollout = mean of its attempts at this cell,
+                # plus one zero per non-participating rollout, divide by full group size.
+                per_rollout_means = torch.stack(
+                    [torch.stack(rs).mean() for rs in rollout_attempts.values()]
+                )
+                n_zeros = len(group) - len(rollout_attempts)
+                zero_pad = torch.zeros(n_zeros, device=token_level_rewards.device)
+                baseline_pop = torch.cat([per_rollout_means, zero_pad])
+                mean_c = torch.mean(baseline_pop)
+                std_c = torch.std(baseline_pop)
+
+                # advantage emitted per attempt (raw r), mean-only centering
+                for i, k, pos, r in participants:
+                    normed = (r - mean_c) / (std_c + epsilon)
+                    valid_adv_vals.append(normed)
+
+                    turn_start = transitions[i][k - 1].item() + 1 if k > 0 else 0
+                    turn_end = pos
+                    advantages[i, turn_start:turn_end + 1] = normed
+
+            # --- Step 3c: INVALID and direct-JSON get the worst advantage in the group ---
+            if valid_adv_vals:
+                group_min = torch.stack(valid_adv_vals).min().item()
+            else:
+                group_min = 0.0
+
+            if group_min < 0:
+                invalid_adv = group_min * INVALID_FACTOR
+                json_adv = group_min * JSON_FACTOR
+            else:
+                invalid_adv = INVALID_FLOOR
+                json_adv = JSON_FLOOR
+
+            for i in group:
+                cells_i = tool_cells[i] if tool_cells is not None else []
+                has_call = any(c is not None for c in cells_i)
+
+                if not has_call and K[i] > 0:
+                    # direct-JSON rollout (no tool calls at all)
+                    pos = transitions[i][-1].item()
+                    advantages[i, 0:pos + 1] = json_adv
+                    continue
+
+                # INVALID turns within a rollout that did make calls
+                for k, c in enumerate(cells_i):
+                    if c == ("INVALID", "INVALID") and k < K[i]:
+                        pos = transitions[i][k].item()
+                        turn_start = transitions[i][k - 1].item() + 1 if k > 0 else 0
+                        advantages[i, turn_start:pos + 1] = invalid_adv
+
+        # --- DEBUG: cell-advantage stats for every puzzle in this batch ---
+        if not hasattr(compute_grpo_process_advantage, '_call_count'):
+            compute_grpo_process_advantage._call_count = 0
+        compute_grpo_process_advantage._call_count += 1
+        if compute_grpo_process_advantage._call_count % 10 == 1:
+
+            print(f"\n[CELL_ADV_DEBUG]")
+            for idx, group in id2indices.items():
+                n_unique = len(set(c for i in group for c in (tool_cells[i] or []) if c is not None))
+                cell_stats = []
+                for cell in set(c for i in group for c in (tool_cells[i] or []) if c is not None):
+                    advs_at_cell = []
+                    for i in group:
+                        cells_i = tool_cells[i] or []
+                        for k, c in enumerate(cells_i):
+                            if c == cell and k < K[i]:
+                                pos = transitions[i][k].item()
+                                advs_at_cell.append(advantages[i, pos].item())
+                    if advs_at_cell:
+                        cell_stats.append((cell, len(advs_at_cell), len(group),
+                                           sum(advs_at_cell) / len(advs_at_cell),
+                                           max(advs_at_cell) - min(advs_at_cell)))
+                if cell_stats:
+                    mean_abs_adv = sum(abs(s[3]) for s in cell_stats) / len(cell_stats)
+                    mean_spread = sum(s[4] for s in cell_stats) / len(cell_stats)
+                    mean_participation = sum(s[1] / s[2] for s in cell_stats) / len(cell_stats)
+                    print(f"  puzzle={idx} n_unique_cells={n_unique} "
+                          f"mean|adv|={mean_abs_adv:.4f} mean_spread={mean_spread:.4f} "
+                          f"participation={mean_participation:.2%}")
+                    print(f"  per-cell breakdown:")
+                    for cell, n_part, n_group, mean_adv, spread in cell_stats:
+                        print(f"    cell={cell} participants={n_part}/{n_group} "
+                              f"mean_adv={mean_adv:.4f} spread={spread:.4f}")
+
+    return advantages, advantages
+
+@register_adv_est("grpo_outcome_json_aware")
+def compute_grpo_outcome_advantage_json_aware(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    tool_cells: Optional[list] = None,
+    epsilon: float = 1e-6,
+    norm_adv_by_std_in_grpo: bool = True,
+    config: Optional[AlgoConfig] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Vanilla GRPO outcome advantage, except rollouts with no tool calls at all
+    (straight-JSON) are excluded from each group's mean/std computation and
+    instead assigned group_min * JSON_FACTOR (or JSON_FLOOR if group_min >= 0),
+    guaranteeing they rank worst in the group without inflating std for the
+    real tool-calling rollouts.
+    """
+    JSON_FACTOR = 1.5
+    JSON_FLOOR = -2.0
+
+    scores = token_level_rewards.sum(dim=-1)
+    bsz = scores.shape[0]
+
+    def is_straight_json(i):
+        cells_i = tool_cells[i] if tool_cells is not None else None
+        return not cells_i
+
+    id2indices = defaultdict(list)
+    for i in range(bsz):
+        id2indices[index[i]].append(i)
+
+    advantages = torch.zeros_like(scores)
+
+    with torch.no_grad():
+        for idx, group in id2indices.items():
+            normal = [i for i in group if not is_straight_json(i)]
+            json_rollouts = [i for i in group if is_straight_json(i)]
+
+            if len(normal) == 0:
+                for i in json_rollouts:
+                    advantages[i] = JSON_FLOOR
+                print(f"[JSON_ADV_DEBUG] puzzle={idx} ALL_STRAIGHT_JSON n={len(json_rollouts)} adv={JSON_FLOOR}")
+                continue
+
+            if len(normal) == 1:
+                mean = torch.tensor(0.0)
+                std = torch.tensor(1.0)
+            else:
+                normal_scores = scores[normal]
+                mean = torch.mean(normal_scores)
+                std = torch.std(normal_scores)
+
+            for i in normal:
+                advantages[i] = (scores[i] - mean) / (std + epsilon) if norm_adv_by_std_in_grpo else scores[i] - mean
+
+            if json_rollouts:
+                group_min = torch.stack([advantages[i] for i in normal]).min().item()
+                json_adv = group_min * JSON_FACTOR if group_min < 0 else JSON_FLOOR
+                for i in json_rollouts:
+                    advantages[i] = json_adv
+
+                normal_advs = [round(advantages[i].item(), 3) for i in normal]
+                print(
+                    f"[JSON_ADV_DEBUG] puzzle={idx} n_normal={len(normal)} n_json={len(json_rollouts)} "
+                    f"normal_scores={[round(scores[i].item(),2) for i in normal]} "
+                    f"normal_advs={normal_advs} group_min={round(group_min,3)} "
+                    f"json_adv={round(json_adv,3)} is_worst={json_adv <= min(normal_advs)}"
+                )
+
+        advantages = advantages.unsqueeze(-1) * response_mask
+
+    return advantages, advantages
 
 @register_adv_est(AdvantageEstimator.GRPO_VECTORIZED)
 def compute_grpo_vectorized_outcome_advantage(
@@ -338,10 +721,10 @@ def compute_grpo_vectorized_outcome_advantage(
     config: Optional[AlgoConfig] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Vectorized GRPO（outcome-only）:
+    Vectorized GRPO(outcome-only):
       For each group g:
       a_i = \\frac{r_i - \\mu_g}{\\sigma_g} (or without dividing by \\sigma_g),
-      then broadcast the scalar across the token dimension (multiplied by response_mask).。
+      then broadcast the scalar across the token dimension (multiplied by response_mask).?
     """
     with torch.no_grad():
         scores = token_level_rewards.sum(dim=-1)
@@ -374,7 +757,7 @@ def compute_grpo_passk_outcome_advantage(
     Args:
         token_level_rewards: (bs, response_length)
         response_mask: (bs, response_length)
-        index: (bs,) → group ID per sample
+        index: (bs,) ? group ID per sample
         epsilon: float for numerical stability
         config: (AlgoConfig) algorithm settings, which contains "norm_adv_by_std_in_grpo"
 
@@ -855,7 +1238,7 @@ def compute_policy_loss(
         response_mask (torch.Tensor):
             Mask indicating which tokens to include in the loss, shape (batch_size, response_length).
         cliprange (float, optional):
-            Clipping parameter ε for standard PPO. See https://arxiv.org/abs/1707.06347.
+            Clipping parameter e for standard PPO. See https://arxiv.org/abs/1707.06347.
             Defaults to None (must be provided).
         cliprange_low (float, optional):
             Lower clip range for dual-clip PPO. Defaults to same as `cliprange`.
@@ -938,7 +1321,7 @@ def compute_policy_loss_vanilla(
 
     assert config is not None
     assert not isinstance(config, AlgoConfig)
-    clip_ratio = config.clip_ratio  # Clipping parameter ε for standard PPO. See https://arxiv.org/abs/1707.06347.
+    clip_ratio = config.clip_ratio  # Clipping parameter e for standard PPO. See https://arxiv.org/abs/1707.06347.
     clip_ratio_low = config.clip_ratio_low if config.clip_ratio_low is not None else clip_ratio
     clip_ratio_high = config.clip_ratio_high if config.clip_ratio_high is not None else clip_ratio
     clip_ratio_c = config.get(  # Lower bound of the ratio for dual-clip PPO. See https://arxiv.org/pdf/1912.09729.
@@ -1033,14 +1416,14 @@ def compute_policy_loss_gspo(
     negative_approx_kl = log_prob - old_log_prob
 
     # compute sequence-level importance ratio:
-    # si(θ) = (π_θ(yi|x)/π_θold(yi|x))^(1/|yi|) =
-    # exp [(1/|y_i|) * Σ_t log(π_θ(y_i,t|x,y_i,<t)/π_θold(y_i,t|x,y_i,<t))]
+    # si(?) = (p_?(yi|x)/p_?old(yi|x))^(1/|yi|) =
+    # exp [(1/|y_i|) * S_t log(p_?(y_i,t|x,y_i,<t)/p_?old(y_i,t|x,y_i,<t))]
     seq_lengths = torch.sum(response_mask, dim=-1).clamp(min=1)
     negative_approx_kl_seq = torch.sum(negative_approx_kl * response_mask, dim=-1) / seq_lengths
 
     # Combined ratio at token level:
-    # s_i,t(θ) = sg[s_i(θ)] · π_θ(y_i,t|x, y_i,<t) / sg[π_θ(y_i,t|x, y_i,<t)]
-    # In log space: log(s_i,t(θ)) = sg[log(s_i(θ))] + log_prob - sg[log_prob]
+    # s_i,t(?) = sg[s_i(?)] � p_?(y_i,t|x, y_i,<t) / sg[p_?(y_i,t|x, y_i,<t)]
+    # In log space: log(s_i,t(?)) = sg[log(s_i(?))] + log_prob - sg[log_prob]
     log_seq_importance_ratio = log_prob - log_prob.detach() + negative_approx_kl_seq.detach().unsqueeze(-1)
     log_seq_importance_ratio = torch.clamp(log_seq_importance_ratio, max=10.0)  # clamp for numerical stability
 
@@ -1113,12 +1496,12 @@ def compute_policy_loss_sapo(
         return torch.sigmoid(tau * (x - 1.0)) * (4.0 / tau)
 
     # compute IS at token level:
-    # r_{i,t}(θ) = π_θ(y_{i,t}|x, y_{i,<t}) / π_θold(y_{i,t}|x, y_{i,<t})]
-    # In log space: log(r_{i,t}(θ)) = log_prob - ol_log_prob
+    # r_{i,t}(?) = p_?(y_{i,t}|x, y_{i,<t}) / p_?old(y_{i,t}|x, y_{i,<t})]
+    # In log space: log(r_{i,t}(?)) = log_prob - ol_log_prob
     negative_approx_kl = log_prob - old_log_prob
     # Clamp negative_approx_kl for stability
     negative_approx_kl = torch.clamp(negative_approx_kl, min=-20.0, max=20.0)
-    # finally exp() to remove log and get r_{i,t}(θ)
+    # finally exp() to remove log and get r_{i,t}(?)
     ratio = torch.exp(negative_approx_kl)
 
     # tau_{i,t} is tau_pos if adv > 0 else tau_neg
@@ -1128,7 +1511,7 @@ def compute_policy_loss_sapo(
         other=tau_neg,  # if A_{i,t} <= 0 we set to tau_neg
     )
 
-    # compute the gates f_{i,t}(r_{i,t}(θ)) at token level
+    # compute the gates f_{i,t}(r_{i,t}(?)) at token level
     gates = gate_function(ratio, taus)
 
     # compute policy gradient loss
@@ -1220,7 +1603,7 @@ def compute_policy_loss_clip_cov(
         response_mask (torch.Tensor):
             Mask indicating which tokens to include in the loss, shape (batch_size, response_length).
         cliprange (float, optional):
-            Clipping parameter ε for standard PPO. See https://arxiv.org/abs/1707.06347.
+            Clipping parameter e for standard PPO. See https://arxiv.org/abs/1707.06347.
             Defaults to None (must be provided).
         cliprange_low (float, optional):
             Lower clip range for dual-clip PPO. Defaults to same as `cliprange`.
@@ -1486,7 +1869,7 @@ def compute_policy_loss_cispo(
     clip_ratio_low = config.clip_ratio_low if config.clip_ratio_low is not None else config.clip_ratio
     clip_ratio_high = config.clip_ratio_high if config.clip_ratio_high is not None else config.clip_ratio
 
-    # Compute importance sampling ratio: π_θ / π_θ_old
+    # Compute importance sampling ratio: p_? / p_?_old
     negative_approx_kl = log_prob - old_log_prob
     # Clamp for numerical stability
     negative_approx_kl = torch.clamp(negative_approx_kl, min=-20.0, max=20.0)
@@ -1500,7 +1883,7 @@ def compute_policy_loss_cispo(
     clipped_ratio = torch.clamp(ratio, 1 - clip_ratio_low, 1 + clip_ratio_high)
     clipped_ratio_sg = clipped_ratio.detach()
 
-    # CISPO objective function (to maximize): J = sg(clip(ratio)) * A * log π_θ
+    # CISPO objective function (to maximize): J = sg(clip(ratio)) * A * log p_?
     # Loss function (to minimize): L = -J = -sg(clip(ratio)) * A * log_prob
     pg_losses = -clipped_ratio_sg * advantages * log_prob
 
@@ -1744,13 +2127,13 @@ def compute_policy_loss_reinforce(
 
     Mathematical formulation:
         Without IS (rollout_is_weights=None):
-            L = -E[log π(a|s) * A(s,a)]
-            Gradient: ∇_θ L = -E[∇log π(a|s) * A] (standard REINFORCE)
+            L = -E[log p(a|s) * A(s,a)]
+            Gradient: ?_? L = -E[?log p(a|s) * A] (standard REINFORCE)
 
         With IS (rollout_is_weights provided):
-            L = -E_π_rollout[w * log π(a|s) * A(s,a)]
-            where w = π_current / π_rollout (truncated IS weight)
-            Gradient: ∇_θ L = -E[w * ∇log π(a|s) * A] (IS-corrected policy gradient)
+            L = -E_p_rollout[w * log p(a|s) * A(s,a)]
+            where w = p_current / p_rollout (truncated IS weight)
+            Gradient: ?_? L = -E[w * ?log p(a|s) * A] (IS-corrected policy gradient)
 
     Args:
         rollout_log_prob: Log probabilities from rollout policy (e.g., vLLM BF16).
@@ -1763,7 +2146,7 @@ def compute_policy_loss_reinforce(
             Shape: (batch_size, seq_length). Should already include rejection sampling.
         loss_agg_mode: Loss aggregation strategy (see agg_loss for details).
         config: Actor config (required for global_batch_info).
-        rollout_is_weights: Pre-computed IS weights (π_current / π_rollout).
+        rollout_is_weights: Pre-computed IS weights (p_current / p_rollout).
             Shape: (batch_size, seq_length). None to disable IS correction.
 
     Returns:
@@ -1774,19 +2157,19 @@ def compute_policy_loss_reinforce(
     Note:
         Unlike PPO (compute_policy_loss_vanilla), this function:
         - Does NOT use PPO clipping
-        - Uses log π(a|s) directly (not ratio)
+        - Uses log p(a|s) directly (not ratio)
         - IS weights are applied as multiplicative factor
     """
     assert config is not None, "ActorConfig must be provided for REINFORCE loss"
 
     # Compute pure policy gradient loss with optional IS correction
-    # Standard REINFORCE: L = -E[log π(a|s) * A]
-    # With IS: L = -E[w * log π(a|s) * A] where w = π_current / π_rollout
+    # Standard REINFORCE: L = -E[log p(a|s) * A]
+    # With IS: L = -E[w * log p(a|s) * A] where w = p_current / p_rollout
     if rollout_is_weights is not None:
-        # IS-corrected policy gradient: L = -E[stopgrad(w) · log π · A]
+        # IS-corrected policy gradient: L = -E[stopgrad(w) � log p � A]
         pg_losses = -advantages * log_prob * rollout_is_weights
     else:
-        # Standard REINFORCE: L = -E[log π · A]
+        # Standard REINFORCE: L = -E[log p � A]
         pg_losses = -advantages * log_prob
 
     # Aggregate loss
@@ -1827,17 +2210,17 @@ def compute_policy_loss_bypass_mode(
     IMPORTANT - Bypass mode semantics:
         In bypass mode, the trainer sets old_log_prob = rollout_log_prob.
         This means:
-        - For REINFORCE: We use IS weights w = π_current / π_rollout explicitly
-        - For PPO-clip: The PPO ratio π_current / π_old = π_current / π_rollout
+        - For REINFORCE: We use IS weights w = p_current / p_rollout explicitly
+        - For PPO-clip: The PPO ratio p_current / p_old = p_current / p_rollout
           already incorporates the IS correction through clipping, so we do NOT
           apply additional IS weights (would be double-counting)
 
     Loss types:
         - "ppo_clip" (default): PPO clipped objective (compute_policy_loss_vanilla)
-            L = -E[min(r*A, clip(r)*A)] where r = π_current / π_rollout
+            L = -E[min(r*A, clip(r)*A)] where r = p_current / p_rollout
             Note: IS weights are NOT applied (clipping handles the ratio)
         - "reinforce": REINFORCE-style policy gradient with IS correction
-            L = -E[w * log π(a|s) * A] where w = π_current / π_rollout
+            L = -E[w * log p(a|s) * A] where w = p_current / p_rollout
 
     Args:
         old_log_prob: In bypass mode, this is actually rollout_log_prob.
@@ -1898,7 +2281,7 @@ def compute_policy_loss_bypass_mode(
     with torch.no_grad():
         rollout_is_weights_proto, modified_response_mask, rollout_metrics = (
             compute_rollout_correction_and_rejection_mask(
-                old_log_prob=log_prob,  # Current policy (for IS ratio: π_current / π_rollout)
+                old_log_prob=log_prob,  # Current policy (for IS ratio: p_current / p_rollout)
                 rollout_log_prob=rollout_log_prob,  # Rollout policy
                 response_mask=response_mask,
                 rollout_is=rollout_is,
@@ -1931,7 +2314,7 @@ def compute_policy_loss_bypass_mode(
         )
 
     elif loss_type == "ppo_clip":
-        # PPO-clip: The ratio π_current/π_old = π_current/π_rollout already handles IS
+        # PPO-clip: The ratio p_current/p_old = p_current/p_rollout already handles IS
         # DO NOT apply IS weights - would be double-counting!
         # The clipping mechanism constrains the effective IS ratio
         pg_loss, pg_metrics = compute_policy_loss_vanilla(  # type: ignore[call-arg]

@@ -220,6 +220,7 @@ class FSDPEngine(BaseEngine):
                 torch_dtype=torch_dtype,
                 config=self.model_config.hf_config,
                 trust_remote_code=self.model_config.trust_remote_code,
+                attn_implementation="sdpa",
             )
 
             use_liger = self.model_config.use_liger
